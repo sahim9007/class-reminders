@@ -12,9 +12,9 @@ TOPIC = os.environ.get("NTFY_TOPIC", "")
 
 # ----- SETTINGS: you can change these numbers -----
 BUS = "301"
-HOME_STOP = "1029"   # outside your home
-UNI_STOP = "1386"    # where you get off (for information)
-BACK_STOP = "1466"   # where you catch the bus home
+HOME_STOP = os.environ.get("HOME_STOP", "")
+UNI_STOP = ""
+BACK_STOP = os.environ.get("BACK_STOP", "")
 RIDE_MIN = 25        # minutes on the bus, stop 1029 to 1386. CHECK THIS!
 WALK_MIN = 7         # walk from stop 1386 to the classroom
 EARLY_MIN = 5        # ideal: be in class this many minutes early
