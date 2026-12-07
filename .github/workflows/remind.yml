@@ -19,7 +19,13 @@ jobs:
         with:
           node-version: 20
       - run: npm install ttc-api
+      - name: Write schedule
+        env:
+          SCHEDULE_CSV: ${{ secrets.SCHEDULE_CSV }}
+        run: printf '%s\n' "$SCHEDULE_CSV" > schedule.csv
       - name: Run reminder script
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          HOME_STOP: ${{ secrets.HOME_STOP }}
+          BACK_STOP: ${{ secrets.BACK_STOP }}
         run: python3 remind.py
