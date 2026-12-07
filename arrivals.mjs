@@ -3,7 +3,10 @@ const ttc = mod.ttc || (mod.default && mod.default.ttc) || mod.default;
 const stopId = process.argv[2];
 
 try {
-  const arrivals = await ttc.arrivalTimes({ stopId });
+  const arrivals = await ttc.arrivalTimes({
+    stopId,
+    ignoreScheduledArrivalTimes: true,
+  });
   console.log(JSON.stringify(arrivals));
 } catch (e) {
   console.error("ERROR: " + e.message);
