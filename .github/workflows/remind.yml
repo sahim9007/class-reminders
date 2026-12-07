@@ -1,0 +1,16 @@
+name: Class reminders
+
+on:
+  schedule:
+    - cron: "*/5 2-14 * * 2-5"
+  workflow_dispatch:
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run reminder script
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python3 remind.py
