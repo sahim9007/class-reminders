@@ -2,7 +2,7 @@ name: Class reminders
 
 on:
   schedule:
-    - cron: "*/5 2-14 * * 2-5"
+    - cron: "*/5 2-17 * * 1-5"
   workflow_dispatch:
 
 concurrency:
@@ -22,7 +22,8 @@ jobs:
       - name: Write schedule
         env:
           SCHEDULE_CSV: ${{ secrets.SCHEDULE_CSV }}
-        run: printf '%s\n' "$SCHEDULE_CSV" > schedule.csv
+        run: |
+          if [ -n "$SCHEDULE_CSV" ]; then printf '%s\n' "$SCHEDULE_CSV" > schedule.csv; fi
       - name: Run reminder script
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
