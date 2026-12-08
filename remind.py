@@ -1,36 +1,34 @@
 import csv
+import hashlib
 import json
 import os
 import subprocess
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Tbilisi")
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 
-# ----- SETTINGS: you can change these numbers -----
 BUS = "301"
-HOME_STOP = os.environ.get("HOME_STOP", "")
-UNI_STOP = ""
-BACK_STOP = os.environ.get("BACK_STOP", "")
-RIDE_MIN = 25        # minutes on the bus, stop 1029 to 1386. CHECK THIS!
-WALK_MIN = 7         # walk from stop 1386 to the classroom
-EARLY_MIN = 5        # ideal: be in class this many minutes early
-LATE_OK_MIN = 5      # acceptable: up to this many minutes late
-RUN_SECONDS = 200    # how long one run keeps watching
-POLL_SECONDS = 30    # how often it checks the buses
-# --------------------------------------------------
+HOME_STOP = os.environ.get("HOME_STOP") or "1029"
+BACK_STOP = os.environ.get("BACK_STOP") or "1466"
+
+# Window (minutes before class) in which the "bus is 5 min away" alert can fire.
+BUS_WINDOW_MIN = 25
+BUS_WINDOW_MAX = 70
+WATCH_SECONDS = 270   # how long one run keeps checking
+POLL_SECONDS = 30     # how often it checks the bus
 
 
-def send(title, message, tags=""):
+def send(title, message, tag=""):
     if not TOPIC:
-        print("No topic set, cannot send.")
+        print("No topic set.")
         return
     headers = {"Title": title}
-    if tags:
-        headers["Tags"] = tags
+    if tag:
+        headers["Tags"] = tag
     req = urllib.request.Request(
         "https://ntfy.sh/" + TOPIC,
         data=message.encode("utf-8"),
@@ -40,203 +38,195 @@ def send(title, message, tags=""):
     print("Sent:", title, "-", message)
 
 
-def recently_sent(tag, minutes=12):
-    # Looks at your own recent messages so we never send the same alert twice.
+def recent(tag, since="3h"):
+    # True if we already sent this alert recently (prevents duplicates).
     try:
-        url = f"https://ntfy.sh/{TOPIC}/json?poll=1&since={minutes}m"
+        url = f"https://ntfy.sh/{TOPIC}/json?poll=1&since={since}"
         with urllib.request.urlopen(url, timeout=20) as r:
             for line in r.read().decode("utf-8").splitlines():
-                if not line.strip():
-                    continue
-                data = json.loads(line)
-                if data.get("event") == "message" and tag in (data.get("tags") or []):
-                    return True
+                if line.strip():
+                    d = json.loads(line)
+                    if d.get("event") == "message" and tag in (d.get("tags") or []):
+                        return True
     except Exception as e:
         print("Could not check history:", e)
     return False
 
 
-def to_minutes(t):
+def make_tag(*parts):
+    return "t" + hashlib.md5("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:10]
+
+
+def to_min(t):
     h, m = t.strip().split(":")
     return int(h) * 60 + int(m)
 
 
-def hhmm(m):
-    m = int(round(m))
-    return f"{m // 60:02d}:{m % 60:02d}"
-
-
-def get_buses(stop, debug=False):
+def load_rows():
     try:
-        r = subprocess.run(
-            ["node", "arrivals.mjs", stop],
-            capture_output=True, text=True, timeout=40,
-        )
+        with open("schedule.csv", newline="", encoding="utf-8") as f:
+            return [r for r in csv.DictReader(f) if (r.get("start") or "").strip()]
+    except Exception as e:
+        print("Could not read schedule:", e)
+        return []
+
+
+def is_online(r):
+    return (r.get("room") or "").strip().lower() == "online"
+
+
+def where(r):
+    room = (r.get("room") or "").strip()
+    if not room:
+        return "room not specified"
+    return "online" if room.lower() == "online" else "room " + room
+
+
+def describe(r):
+    return f"{r['start'].strip()}-{(r.get('end') or '').strip()}  {r['class'].strip()}, {where(r)}"
+
+
+def get_buses(stop):
+    # Returns a sorted list of LIVE arrival minutes, or None if the lookup failed.
+    try:
+        res = subprocess.run(["node", "arrivals.mjs", stop],
+                             capture_output=True, text=True, timeout=40)
     except Exception as e:
         print("Bus lookup crashed:", e)
         return None
-    if debug:
-        print("RAW stop", stop, ":", r.stdout[:1500], r.stderr[:500])
-    if r.returncode != 0:
-        print("Bus lookup failed:", r.stderr.strip()[:300])
+    if res.returncode != 0:
+        print("Bus lookup failed:", res.stderr.strip()[:300])
         return None
     try:
-        data = json.loads(r.stdout)
+        data = json.loads(res.stdout)
     except Exception:
         print("Bus data could not be read.")
         return None
-    buses = []
+    mins = []
     for a in data:
         if str(a.get("shortName", "")).strip() != BUS:
             continue
         m = a.get("realtimeArrivalMinutes")
-        if m is None:
-            m = a.get("scheduledArrivalMinutes")
-        if m is None:
-            continue
-        buses.append({"min": float(m), "live": bool(a.get("realtime"))})
-    buses.sort(key=lambda b: b["min"])
-    return buses
+        if a.get("realtime") and m is not None:
+            mins.append(float(m))
+    return sorted(mins)
 
 
-def run_test():
-    lines = []
+def run_test(now, rows, todays):
+    msg = "It works! Your class reminders are connected.\n"
+    msg += f"Time now: {now.strftime('%A %H:%M')}\n"
+    msg += f"Classes in schedule: {len(rows)}\nClasses today: {len(todays)}\n"
     for stop in (HOME_STOP, BACK_STOP):
-        b = get_buses(stop, debug=True)
+        b = get_buses(stop)
         if b is None:
-            lines.append(f"Stop {stop}: could not read bus data")
+            msg += f"Stop {stop}: could not read bus data\n"
         elif not b:
-            lines.append(f"Stop {stop}: no bus {BUS} listed right now")
+            msg += f"Stop {stop}: no live bus {BUS} right now\n"
         else:
-            parts = []
-            for x in b[:3]:
-                parts.append(f"{int(x['min'])} min" + ("" if x["live"] else " (timetable)"))
-            lines.append(f"Stop {stop}: bus {BUS} in " + ", ".join(parts))
-    send("Test", "It works! Reminder system connected.\n" + "\n".join(lines))
+            msg += f"Stop {stop}: live bus {BUS} in " + ", ".join(str(int(x)) + " min" for x in b[:3]) + "\n"
+    send("Test", msg.strip())
 
 
-def morning_step(job, now_min):
-    S, D = job["start"], job["latest"]
-    name, room = job["name"], job["room"]
-    limit = S + LATE_OK_MIN
-    ideal = S - EARLY_MIN - WALK_MIN - RIDE_MIN
-
-    if not recently_sent("headsup", 90):
-        send("Class today",
-             f"{name} at {hhmm(S)}, room {room}. I will alert you when bus {BUS} "
-             f"is 5 min away. Best bus: around {hhmm(ideal)}. Latest: around {hhmm(D)}.",
-             "headsup")
-
-    buses = get_buses(HOME_STOP)
-    if buses is None:
-        if not recently_sent("busfail", 60):
-            send("Bus data problem",
-                 f"Could not read live bus data. For {name} at {hhmm(S)}, "
-                 f"try to be on the bus at home between {hhmm(ideal)} and {hhmm(D)}.",
-                 "busfail")
-        return
-
-    candidates = [b for b in buses if 2 <= b["min"] <= 6]
-    if not candidates or recently_sent("morningbus", 12):
-        return
-    c = candidates[0]
-    reach = now_min + c["min"] + RIDE_MIN + WALK_MIN
-    live_note = "" if c["live"] else " (timetable time, not live)"
-
-    if reach <= limit:
-        send("Leave now",
-             f"Bus {BUS} arrives in {int(c['min'])} min{live_note}. {name} at {hhmm(S)}, "
-             f"room {room}. You should be in class around {hhmm(reach)}.",
-             "morningbus")
-    else:
-        late = int(reach - S)
-        send("You may be late",
-             f"Bus {BUS} arrives in {int(c['min'])} min{live_note}, but you would reach "
-             f"{name} about {late} min after it starts. Go anyway!",
-             "morningbus")
-
-
-def home_step(job, now_min):
-    buses = get_buses(BACK_STOP)
-    if buses is None:
-        return
-    candidates = [b for b in buses if 2 <= b["min"] <= 6]
-    if not candidates or recently_sent("homebus", 12):
-        return
-    c = candidates[0]
-    live_note = "" if c["live"] else " (timetable time, not live)"
-    send("Bus home",
-         f"Bus {BUS} arrives at stop {BACK_STOP} in {int(c['min'])} min{live_note}. Time to go home.",
-         "homebus")
-
-
-def watch(job):
-    stop_at = time.time() + RUN_SECONDS
+def watch_bus(first):
+    # Checks every 30 seconds and alerts once when a live bus is about 5 min away.
+    stop_at = time.time() + WATCH_SECONDS
     while True:
         now = datetime.now(TZ)
         now_min = now.hour * 60 + now.minute + now.second / 60
-        if now_min > job["to"]:
-            break
-        if job["kind"] == "morning":
-            morning_step(job, now_min)
-        else:
-            home_step(job, now_min)
+        until = to_min(first["start"]) - now_min
+        if not (BUS_WINDOW_MIN <= until <= BUS_WINDOW_MAX):
+            return
+        if recent("busnow", "10m"):
+            return
+        buses = get_buses(HOME_STOP)
+        cand = [m for m in (buses or []) if 4 <= m <= 6]
+        if cand:
+            send("Leave now",
+                 f"Bus {BUS} arrives in {int(round(cand[0]))} min.\n"
+                 f"{first['class'].strip()} at {first['start'].strip()}, {where(first)}.",
+                 "busnow")
+            return
         if time.time() + POLL_SECONDS > stop_at:
-            break
+            return
         time.sleep(POLL_SECONDS)
 
 
 def main():
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        run_test()
-        return
-
     now = datetime.now(TZ)
-    today = now.strftime("%A")
+    date = now.date()
     now_min = now.hour * 60 + now.minute
+    today_name = now.strftime("%A")
+    tomorrow_name = (now + timedelta(days=1)).strftime("%A")
 
-    with open("schedule.csv", newline="", encoding="utf-8") as f:
-        classes = [r for r in csv.DictReader(f) if r["day"].strip() == today]
-    classes.sort(key=lambda r: to_minutes(r["start"]))
-    if not classes:
+    rows = load_rows()
+
+    def for_day(name):
+        return sorted([r for r in rows if (r.get("day") or "").strip().lower() == name.lower()],
+                      key=lambda r: to_min(r["start"]))
+
+    todays = for_day(today_name)
+
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        run_test(now, rows, todays)
         return
 
-    # Short reminders for every class except the first of the day
-    prev_end = None
-    for i, c in enumerate(classes):
-        start = to_minutes(c["start"])
-        until = start - now_min
-        back_to_back = prev_end is not None and start - prev_end <= 20
-        prev_end = to_minutes(c["end"])
-        if i == 0:
-            continue
-        room = c["room"].strip()
-        online = room.lower() == "online"
-        where = "online" if online else "room " + room
-        name = c["class"].strip()
-        if back_to_back or online:
-            if 5 < until <= 15:
-                send("Next class", f"{name} at {c['start']}, {where}. Starts in {until} min.")
-        elif 30 < until <= 40:
-            send("Class reminder", f"{name} at {c['start']}, {where}. Starts in {until} min.")
+    # 1) Night before, 21:00 to 21:25
+    if 21 * 60 <= now_min <= 21 * 60 + 25:
+        tomorrow = for_day(tomorrow_name)
+        tag = make_tag("night", date)
+        if tomorrow and not recent(tag):
+            send("Tomorrow: " + tomorrow_name,
+                 "\n".join(describe(r) for r in tomorrow), tag)
 
-    # Bus watching jobs
-    jobs = []
-    first = classes[0]
-    if first["room"].strip().lower() != "online":
-        S = to_minutes(first["start"])
-        ideal = S - EARLY_MIN - WALK_MIN - RIDE_MIN
-        D = S + LATE_OK_MIN - WALK_MIN - RIDE_MIN
-        jobs.append({"kind": "morning", "from": ideal - 15, "to": D + 10, "start": S,
-                     "latest": D, "name": first["class"].strip(), "room": first["room"].strip()})
-    last = classes[-1]
-    if last["room"].strip().lower() != "online":
-        E = to_minutes(last["end"])
-        jobs.append({"kind": "home", "from": E - 10, "to": E + 30})
+    # 2) Morning, 09:00 to 09:25
+    if 9 * 60 <= now_min <= 9 * 60 + 25:
+        tag = make_tag("morning", date)
+        if todays and not recent(tag):
+            send("Today: " + today_name,
+                 "\n".join(describe(r) for r in todays), tag)
 
-    for job in jobs:
-        if job["from"] <= now_min <= job["to"]:
-            watch(job)
+    # 3) One hour before each class
+    for r in todays:
+        until = to_min(r["start"]) - now_min
+        if 52 <= until <= 62:
+            tag = make_tag("hour", date, r["start"], r["class"])
+            if not recent(tag):
+                send("Class in 1 hour",
+                     f"{r['class'].strip()} at {r['start'].strip()}, {where(r)}.\nStarts in about 1 hour.", tag)
+
+    in_person = [r for r in todays if not is_online(r)]
+    if not in_person:
+        return
+    first = in_person[0]
+
+    # 4) Bus 301 heads-up, 30 to 35 minutes before the first class
+    until = to_min(first["start"]) - now_min
+    if 29 <= until <= 38:
+        tag = make_tag("bus", date)
+        if not recent(tag):
+            buses = get_buses(HOME_STOP)
+            if buses:
+                text = f"Bus {BUS} arrives at your stop in {int(buses[0])} min"
+                if len(buses) > 1:
+                    text += f" (next: {int(buses[1])} min)"
+                text += f".\n{first['class'].strip()} at {first['start'].strip()}, {where(first)}."
+                send("Bus " + BUS, text, tag)
+            elif until <= 31:
+                send("Bus " + BUS,
+                     f"No live bus {BUS} found right now. Check the Tbilisi app.\n"
+                     f"{first['class'].strip()} at {first['start'].strip()}.", tag)
+
+    # 5) Going home: bus 301 from the university stop
+    last_end = max(to_min(r["end"]) for r in in_person if (r.get("end") or "").strip())
+    if last_end - 10 <= now_min <= last_end + 30:
+        buses = get_buses(BACK_STOP)
+        cand = [m for m in (buses or []) if 2 <= m <= 7]
+        if cand and not recent("homebus", "12m"):
+            send("Bus home",
+                 f"Bus {BUS} arrives at stop {BACK_STOP} in {int(cand[0])} min.", "homebus")
+
+    # 6) "Bus is 5 min away" alert before the first class (keeps checking up to ~4.5 min)
+    watch_bus(first)
 
 
 main()
