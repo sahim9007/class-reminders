@@ -15,7 +15,8 @@ BUS = "301"
 UP_BUS = "331"
 UNI_STOP = "1386"                                  # where you get off
 UP_STOP = os.environ.get("BACK_STOP") or "1466"    # opposite stop where the 331 stops
-RIDE_MIN = 28          # keep the same as RIDE_MIN in remind.py
+RIDE_FAST = 20         # shortest ride from home stop to stop 1386
+RIDE_SLOW = 28         # longest ride
 ALERT_BEFORE = 1.5     # send when your 301 is this many minutes from stop 1386, or less
 WATCH_SECONDS = 290
 POLL_SECONDS = 20
@@ -75,16 +76,16 @@ def get_live(stop, bus):
     return sorted(mins)
 
 
-def expected_arrivals(msgs):
-    # From each "Leave now" message, estimate when that bus reaches the university stop.
-    etas = []
+def boarded_times(msgs):
+    # From each "Leave now" message, the time your bus reaches the home stop.
+    times = []
     for d in msgs:
         if d.get("title") not in ("Leave now", "You may be late"):
             continue
         m = re.search(r"\((\d\d):(\d\d)\)", d.get("message", ""))
         if m:
-            etas.append(int(m.group(1)) * 60 + int(m.group(2)) + RIDE_MIN)
-    return sorted(set(etas))
+            times.append(int(m.group(1)) * 60 + int(m.group(2)))
+    return sorted(set(times))
 
 
 def build_message(t, ups, now_min):
@@ -122,22 +123,25 @@ def main():
         now_min = now.hour * 60 + now.minute + now.second / 60
         done = {t for d in msgs for t in (d.get("tags") or [])}
         active = False
-        for eta in expected_arrivals(msgs):
-            tag = f"uni{eta}"
-            if tag in done or not (eta - 10 <= now_min <= eta + 4):
+        for board in boarded_times(msgs):
+            fast, slow = board + RIDE_FAST, board + RIDE_SLOW
+            mid = (fast + slow) / 2
+            tag = f"uni{board}"
+            if tag in done or not (fast - 10 <= now_min <= slow + 4):
                 continue
             active = True
 
             t, live = None, False
             at_uni = get_live(UNI_STOP, BUS)
             if at_uni:
-                near = [m for m in at_uni if abs(now_min + m - eta) <= 8]
+                near = [m for m in at_uni if fast - 3 <= now_min + m <= slow + 3]
                 if near:
-                    t = min(near, key=lambda m: abs(now_min + m - eta))
+                    t = min(near, key=lambda m: abs(now_min + m - mid))
                     live = True
             if t is None:
-                t = max(eta - now_min, 0)
-            print("Expected arrival", hhmm(eta), "| in", round(t, 1), "min | live:", live)
+                t = max(mid - now_min, 0)
+            print("Boarded", hhmm(board), "| arrival window", hhmm(fast), "-", hhmm(slow),
+                  "| in", round(t, 1), "min | live:", live)
             if t > ALERT_BEFORE:
                 continue
 
