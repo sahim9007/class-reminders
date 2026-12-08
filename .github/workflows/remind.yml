@@ -12,7 +12,7 @@ concurrency:
 jobs:
   remind:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,3 +30,9 @@ jobs:
           HOME_STOP: ${{ secrets.HOME_STOP }}
           BACK_STOP: ${{ secrets.BACK_STOP }}
         run: python3 remind.py
+      - name: Check bus 331
+        if: ${{ !cancelled() }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          BACK_STOP: ${{ secrets.BACK_STOP }}
+        run: python3 hill.py
