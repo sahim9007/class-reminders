@@ -15,11 +15,11 @@ BUS = "301"
 HOME_STOP = os.environ.get("HOME_STOP") or "1029"
 BACK_STOP = os.environ.get("BACK_STOP") or "1466"
 
-# Window (minutes before class) in which the "bus is 5 min away" alert can fire.
-BUS_WINDOW_MIN = 25
+BUS_WINDOW_MIN = 25   # "bus is 5 min away" alert: from 70 to 25 min before class
 BUS_WINDOW_MAX = 70
-WATCH_SECONDS = 270   # how long one run keeps checking
-POLL_SECONDS = 30     # how often it checks the bus
+TRIP_GAP_MIN = 60     # a class counts as a new trip if it starts 60+ min after the previous one ends
+WATCH_SECONDS = 270
+POLL_SECONDS = 30
 
 
 def send(title, message, tag=""):
@@ -38,7 +38,7 @@ def send(title, message, tag=""):
     print("Sent:", title, "-", message)
 
 
-def recent(tag, since="3h"):
+def recent(tag, since="6h"):
     # True if we already sent this alert recently (prevents duplicates).
     try:
         url = f"https://ntfy.sh/{TOPIC}/json?poll=1&since={since}"
@@ -127,24 +127,25 @@ def run_test(now, rows, todays):
     send("Test", msg.strip())
 
 
-def watch_bus(first):
+def watch_bus(trip, date):
     # Checks every 30 seconds and alerts once when a live bus is about 5 min away.
+    tag = make_tag("busnow", date, trip["start"])
     stop_at = time.time() + WATCH_SECONDS
     while True:
         now = datetime.now(TZ)
         now_min = now.hour * 60 + now.minute + now.second / 60
-        until = to_min(first["start"]) - now_min
+        until = to_min(trip["start"]) - now_min
         if not (BUS_WINDOW_MIN <= until <= BUS_WINDOW_MAX):
             return
-        if recent("busnow", "10m"):
+        if recent(tag, "3h"):
             return
         buses = get_buses(HOME_STOP)
         cand = [m for m in (buses or []) if 4 <= m <= 6]
         if cand:
             send("Leave now",
                  f"Bus {BUS} arrives in {int(round(cand[0]))} min.\n"
-                 f"{first['class'].strip()} at {first['start'].strip()}, {where(first)}.",
-                 "busnow")
+                 f"{trip['class'].strip()} at {trip['start'].strip()}, {where(trip)}.",
+                 tag)
             return
         if time.time() + POLL_SECONDS > stop_at:
             return
@@ -165,56 +166,69 @@ def main():
                       key=lambda r: to_min(r["start"]))
 
     todays = for_day(today_name)
+    print("Now:", now.strftime("%A %H:%M"), "| classes:", len(rows), "| today:", len(todays))
 
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         run_test(now, rows, todays)
         return
 
-    # 1) Night before, 21:00 to 21:25
-    if 21 * 60 <= now_min <= 21 * 60 + 25:
+    # 1) Night before, 21:00 to 21:40
+    if 21 * 60 <= now_min <= 21 * 60 + 40:
         tomorrow = for_day(tomorrow_name)
         tag = make_tag("night", date)
         if tomorrow and not recent(tag):
             send("Tomorrow: " + tomorrow_name,
                  "\n".join(describe(r) for r in tomorrow), tag)
 
-    # 2) Morning, 09:00 to 09:25
-    if 9 * 60 <= now_min <= 9 * 60 + 25:
+    # 2) Morning, 09:00 to 09:40
+    if 9 * 60 <= now_min <= 9 * 60 + 40:
         tag = make_tag("morning", date)
         if todays and not recent(tag):
             send("Today: " + today_name,
                  "\n".join(describe(r) for r in todays), tag)
 
-    # 3) One hour before each class
+    # 3) One hour before each class (window: 45 to 65 minutes before)
     for r in todays:
         until = to_min(r["start"]) - now_min
-        if 52 <= until <= 62:
+        print("Class", r["start"], r["class"], "in", until, "min")
+        if 45 <= until <= 65:
             tag = make_tag("hour", date, r["start"], r["class"])
             if not recent(tag):
                 send("Class in 1 hour",
-                     f"{r['class'].strip()} at {r['start'].strip()}, {where(r)}.\nStarts in about 1 hour.", tag)
+                     f"{r['class'].strip()} at {r['start'].strip()}, {where(r)}.\n"
+                     f"Starts in {until} min.", tag)
 
     in_person = [r for r in todays if not is_online(r)]
     if not in_person:
         return
-    first = in_person[0]
 
-    # 4) Bus 301 heads-up, 30 to 35 minutes before the first class
-    until = to_min(first["start"]) - now_min
-    if 29 <= until <= 38:
-        tag = make_tag("bus", date)
-        if not recent(tag):
+    # A "trip" is a class you travel to: the first one, or one that starts 60+ min after the previous one ends.
+    trips = []
+    prev_end = None
+    for r in in_person:
+        s = to_min(r["start"])
+        if prev_end is None or s - prev_end >= TRIP_GAP_MIN:
+            trips.append(r)
+        prev_end = to_min(r["end"]) if (r.get("end") or "").strip() else s + 60
+
+    # 4) Bus 301 heads-up, 29 to 38 minutes before each trip
+    for trip in trips:
+        until = to_min(trip["start"]) - now_min
+        if 29 <= until <= 38:
+            tag = make_tag("bus", date, trip["start"])
+            if recent(tag):
+                continue
             buses = get_buses(HOME_STOP)
             if buses:
                 text = f"Bus {BUS} arrives at your stop in {int(buses[0])} min"
                 if len(buses) > 1:
                     text += f" (next: {int(buses[1])} min)"
-                text += f".\n{first['class'].strip()} at {first['start'].strip()}, {where(first)}."
+                text += f".\n{trip['class'].strip()} at {trip['start'].strip()}, {where(trip)}."
                 send("Bus " + BUS, text, tag)
             elif until <= 31:
                 send("Bus " + BUS,
                      f"No live bus {BUS} found right now. Check the Tbilisi app.\n"
-                     f"{first['class'].strip()} at {first['start'].strip()}.", tag)
+                     f"{trip['class'].strip()} at {trip['start'].strip()}.", tag)
 
     # 5) Going home: bus 301 from the university stop
     last_end = max(to_min(r["end"]) for r in in_person if (r.get("end") or "").strip())
@@ -225,8 +239,12 @@ def main():
             send("Bus home",
                  f"Bus {BUS} arrives at stop {BACK_STOP} in {int(cand[0])} min.", "homebus")
 
-    # 6) "Bus is 5 min away" alert before the first class (keeps checking up to ~4.5 min)
-    watch_bus(first)
+    # 6) "Bus is 5 min away" alert for the trip whose window is open now
+    for trip in trips:
+        until = to_min(trip["start"]) - now_min
+        if BUS_WINDOW_MIN <= until <= BUS_WINDOW_MAX:
+            watch_bus(trip, date)
+            break
 
 
 main()
